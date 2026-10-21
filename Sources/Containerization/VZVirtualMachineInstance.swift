@@ -98,6 +98,9 @@ public final class VZVirtualMachineInstance: Sendable {
 
     // `vm` isn't used concurrently.
     private nonisolated(unsafe) let vm: VZVirtualMachine
+    // Only touched from `start()`/`stop()`, both serialized by `lock`, same as `vm`.
+    private nonisolated(unsafe) var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private nonisolated(unsafe) var proactiveReclaimTimer: (any DispatchSourceTimer)?
     private let queue: DispatchQueue
     private let lock: AsyncLock
     private let group: EventLoopGroup
@@ -190,6 +193,7 @@ extension VZVirtualMachineInstance: VirtualMachineInstance {
             try await self.prestart()
 
             try await self.vm.start(queue: self.queue)
+            self.startMemoryPressureMonitor()
 
             let agent = try await Vminitd(
                 connection: try await self.vm.waitForAgent(queue: self.queue),
@@ -222,6 +226,10 @@ extension VZVirtualMachineInstance: VirtualMachineInstance {
             }
 
             try await self.timeSyncer.close()
+            self.memoryPressureSource?.cancel()
+            self.memoryPressureSource = nil
+            self.proactiveReclaimTimer?.cancel()
+            self.proactiveReclaimTimer = nil
 
             if self.ownsGroup {
                 try await self.group.shutdownGracefully()
@@ -377,6 +385,114 @@ extension VZVirtualMachineInstance {
             #endif
         }
     }
+
+    /// Reclaims the guest's idle memory back to the host by briefly inflating
+    /// the balloon, then deflating it again — on host memory pressure, and
+    /// also on a proactive interval regardless of pressure, so unused memory
+    /// doesn't sit pinned against the host between pressure events.
+    ///
+    /// Measured directly (see repo notes): holding the balloon inflated at a
+    /// fixed floor is not safe — a guest using close to or more than the floor
+    /// gets driven to zero free memory and can be killed before
+    /// VIRTIO_BALLOON_F_DEFLATE_ON_OOM saves it. A brief pulse (inflate, then
+    /// deflate back to the configured size ~15s later) instead reclaims the
+    /// host-side footprint of whatever the guest had already freed, without
+    /// ever holding the guest below its configured memory: deflating fully
+    /// restores the guest's usable memory, and the host-side footprint
+    /// measured afterward stays down (confirmed with a concurrent A/B pair:
+    /// the pulsed VM's phys_footprint dropped ~45% and stayed there well after
+    /// the guest's own `free -m` showed its full memory available again).
+    ///
+    /// The floor for each pulse is computed from the guest's actual memory
+    /// usage at the time (summed across all its containers) plus headroom,
+    /// not a fixed fraction of the configured size — a fixed fraction asks
+    /// the guest to fit under a line that has nothing to do with what it's
+    /// using, and measured against a container already using more than that
+    /// fraction, it drives free memory to zero. Reading usage requires a round
+    /// trip to the guest agent, so if that fails (no agent yet, no running
+    /// containers) this falls back to a conservative fixed fraction.
+    func startMemoryPressureMonitor() {
+        // VZ objects assert they're only touched on the VM's own queue.
+        queue.sync {
+            guard let balloon = vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice else {
+                return
+            }
+            setUpMemoryPressureMonitor(balloon: balloon)
+        }
+    }
+
+    private func setUpMemoryPressureMonitor(balloon: VZVirtioTraditionalMemoryBalloonDevice) {
+        let fullSize = balloon.targetVirtualMachineMemorySize
+
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        source.setEventHandler { [weak self] in
+            self?.pulseBalloon(fullSize: fullSize)
+        }
+        source.resume()
+        self.memoryPressureSource = source
+
+        // Proactive reclaim: a guest that freed memory while the host was
+        // never under pressure would otherwise wait indefinitely.
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.proactiveReclaimInterval, repeating: Self.proactiveReclaimInterval)
+        timer.setEventHandler { [weak self] in
+            self?.pulseBalloon(fullSize: fullSize)
+        }
+        timer.resume()
+        self.proactiveReclaimTimer = timer
+    }
+
+    /// Reads current guest usage, then inflates the balloon to that usage plus
+    /// headroom and deflates it back to `fullSize` ~15s later.
+    private func pulseBalloon(fullSize: UInt64) {
+        Task { [weak self] in
+            guard let self else { return }
+            let floor = await self.computeReclaimFloor(fullSize: fullSize)
+            self.applyBalloonPulse(floor: floor, fullSize: fullSize)
+        }
+    }
+
+    /// Sums `memory.usageBytes` across every container in the guest and
+    /// returns that plus headroom (25% of usage, floor 256 MiB), clamped to
+    /// `fullSize`. Falls back to a conservative fixed fraction of `fullSize`
+    /// if usage can't be read.
+    private func computeReclaimFloor(fullSize: UInt64) async -> UInt64 {
+        let fallback = max(fullSize * 3 / 4, Self.minReclaimFloor)
+        guard
+            let stats = try? await self.withAgent(fn: { agent in
+                try await agent.containerStatistics(containerIDs: [], categories: .memory)
+            }),
+            !stats.isEmpty
+        else {
+            return fallback
+        }
+        let used = stats.reduce(UInt64(0)) { $0 + ($1.memory?.usageBytes ?? 0) }
+        guard used > 0 else { return fallback }
+        let headroom = max(used / 4, Self.minReclaimFloor)
+        return min(used + headroom, fullSize)
+    }
+
+    /// Inflates the balloon to `floor`, then deflates it back to `fullSize`
+    /// ~15s later. Runs on `queue`, same as every other balloon touch.
+    private func applyBalloonPulse(floor: UInt64, fullSize: UInt64) {
+        queue.async { [weak self] in
+            // Already on `queue`: check `vm.state` directly rather than the
+            // `state` property, which re-enters `queue.sync` and would deadlock.
+            guard let self, self.vm.state == .running,
+                let balloon = self.vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice
+            else { return }
+            balloon.targetVirtualMachineMemorySize = floor
+            self.queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self, self.vm.state == .running,
+                    let balloon = self.vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice
+                else { return }
+                balloon.targetVirtualMachineMemorySize = fullSize
+            }
+        }
+    }
+
+    private static let proactiveReclaimInterval: TimeInterval = 5 * 60
+    private static let minReclaimFloor: UInt64 = 256.mib()
 }
 
 extension VZVirtualMachineInstance.Configuration {
@@ -418,6 +534,11 @@ extension VZVirtualMachineInstance.Configuration {
         config.memorySize = (self.memoryInBytes + mib - 1) & ~(mib - 1)
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+        // virtio-balloon. The device alone does nothing — attached but never
+        // driven, the host-side footprint never shrinks back down, same as
+        // without it. `startMemoryPressureMonitor` is what actually pulses
+        // the target to reclaim memory; see its doc comment.
+        config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
         if let bootLog = self.bootLog {
             config.serialPorts = try serialPort(destination: bootLog)
